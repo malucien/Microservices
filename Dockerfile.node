@@ -1,0 +1,12 @@
+ARG SERVICE=api-gateway
+# Build first: docker build -f Dockerfile.deps -t microservices-node-deps:local .
+FROM microservices-node-deps:local
+ARG SERVICE
+COPY services/${SERVICE} ./
+# gRPC to this compose stack’s OpenTelemetry Collector (:4317). The collector forwards to Jaeger and GhostLayer’s backend OTLP API — do not point the SDK at GhostLayer for OTLP (UI is :13000, API/OTLP is :8000; see otel-collector-config.yaml).
+ENV OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+ENV OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+ENV OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://otel-collector:4317
+ENV OTEL_EXPORTER_OTLP_INSECURE=true
+ENV NODE_OPTIONS="-r /app/lib/otel.js"
+CMD ["node", "index.js"]

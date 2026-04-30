@@ -1,0 +1,30 @@
+{
+  "name": "ghostlayer-simulator",
+  "private": true,
+  "type": "commonjs",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node run-local.cjs",
+    "dev:ui": "cd frontend && npm run dev",
+    "jaeger:up": "node scripts/jaeger-up.cjs",
+    "jaeger:down": "node scripts/jaeger-down.cjs",
+    "docker:deps": "docker build -f Dockerfile.deps -t microservices-node-deps:local .",
+    "docker:up": "npm run docker:deps && docker compose up --build -d",
+    "docker:restart": "docker compose down && npm run docker:up"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.8.0",
+    "@opentelemetry/auto-instrumentations-node": "0.50.0",
+    "@opentelemetry/core": "^1.26.0",
+    "@opentelemetry/exporter-trace-otlp-grpc": "0.50.0",
+    "@opentelemetry/resources": "1.23.0",
+    "@opentelemetry/sdk-node": "0.50.0",
+    "@opentelemetry/semantic-conventions": "1.23.0",
+    "axios": "^1.6.5",
+    "cacheable-lookup": "^7.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "ioredis": "^5.3.2",
+    "ws": "^8.16.0"
+  }
+}

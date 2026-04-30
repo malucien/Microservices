@@ -1,0 +1,8 @@
+# Shared layer for all Node services (one npm install).
+FROM node:20-alpine
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm install --omit=dev --fetch-retries=15 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=120000 \
+    && npm cache clean --force
+COPY lib ./lib
+COPY shared ./shared

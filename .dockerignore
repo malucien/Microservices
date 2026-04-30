@@ -1,0 +1,7 @@
+node_modules
+frontend/node_modules
+*.log
+.git
+.gitignore
+# Local dev symlinks/junctions (lib); image uses COPY lib from repo root only
+services/*/lib

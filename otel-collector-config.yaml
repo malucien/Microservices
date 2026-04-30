@@ -1,0 +1,35 @@
+# Receives OTLP from this app (gRPC/HTTP). Exporters forward to Jaeger and to GhostLayer (standard OTLP/HTTP).
+# GhostLayer: port 13000 is the Vite dashboard (frontend 13000:3000), NOT the OTLP API. OTLP/HTTP POST /v1/traces is on the
+# backend (e.g. 8000:8000). From this Microservices collector on the host → GhostLayer backend: host.docker.internal:8000.
+# If this collector shared a network with GhostLayer’s compose, use http://backend:8000/v1/traces instead.
+# If the FastAPI route for OTLP changes, update otlphttp/ghostlayer.traces_endpoint only.
+# The Node app never sends OTLP to GhostLayer directly — only the collector does.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+
+processors:
+  batch:
+
+exporters:
+  debug:
+    verbosity: basic
+
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  otlphttp/ghostlayer:
+    traces_endpoint: http://host.docker.internal:8000/v1/traces
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/jaeger, otlphttp/ghostlayer, debug]

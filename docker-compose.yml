@@ -1,0 +1,155 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.57.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+
+  # Host: publish OTLP gRPC on 4317 (e.g. http://127.0.0.1:4317). External GhostLayer stacks may use 14317 on the host instead; see OPENTELEMETRY.md
+  otel-collector:
+    image: otel/opentelemetry-collector:0.96.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    # Windows/macOS Docker: host.docker.internal is built-in. Linux: map host gateway so the collector can reach GhostLayer’s backend API on the host (OTLP :8000, not the Vite UI :13000; see otel-collector-config.yaml).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - jaeger
+
+  # OTLP: apps export only to otel-collector:4317 (gRPC). The collector forwards OTLP/HTTP to GhostLayer’s backend /v1/traces — not the Vite UI on :13000.
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+      args: { SERVICE: auth-service }
+    environment: &otel
+      OTEL_SERVICE_NAME: auth-service
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+      CHAOS_URL: http://chaos-engine:3010
+    depends_on: [otel-collector, chaos-engine]
+    ports: ["3001:3001"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3001/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  account-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: account-service } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: account-service
+    depends_on: [otel-collector, chaos-engine]
+    ports: ["3002:3002"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3002/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  payment-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: payment-service } }
+    environment: { <<: *otel, OTEL_SERVICE_NAME: payment-service }
+    depends_on: [otel-collector, chaos-engine]
+    ports: ["3004:3004"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3004/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  fraud-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: fraud-service } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: fraud-service
+      ACCOUNT_URL: http://account-service:3002
+    depends_on: [otel-collector, chaos-engine, account-service]
+    ports: ["3005:3005"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3005/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  notification-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: notification-service } }
+    environment: { <<: *otel, OTEL_SERVICE_NAME: notification-service }
+    depends_on: [otel-collector, chaos-engine]
+    ports: ["3006:3006"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3006/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  transaction-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: transaction-service } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: transaction-service
+      REDIS_URL: redis://redis:6379
+      ACCOUNT_URL: http://account-service:3002
+      FRAUD_URL: http://fraud-service:3005
+      PAYMENT_URL: http://payment-service:3004
+      NOTIFY_URL: http://notification-service:3006
+      DASHBOARD_URL: http://dashboard-service:3007
+    depends_on: [redis, otel-collector, chaos-engine, account-service, fraud-service, payment-service, notification-service, dashboard-service]
+    ports: ["3003:3003"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3003/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  api-gateway:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: api-gateway } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: api-gateway
+      AUTH_URL: http://auth-service:3001
+      ACC_URL: http://account-service:3002
+      TRAN_URL: http://transaction-service:3003
+    depends_on: [otel-collector, chaos-engine, auth-service, account-service, transaction-service]
+    ports: ["3000:3000"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  dashboard-service:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: dashboard-service } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: dashboard-service
+      CHAOS_URL: http://chaos-engine:3010
+      REDIS_URL: redis://redis:6379
+    depends_on: [otel-collector, chaos-engine, redis]
+    ports: ["3007:3007"]
+    healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3007/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }
+
+  background-worker:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: background-worker } }
+    environment: { <<: *otel, OTEL_SERVICE_NAME: background-worker, CHAOS_URL: http://chaos-engine:3010, TX: http://transaction-service:3003, ACC2: http://account-service:3002 }
+    depends_on: [chaos-engine, transaction-service, account-service, otel-collector]
+
+  chaos-engine:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: chaos-engine } }
+    environment:
+      <<: *otel
+      CHAOS_PERIOD_MS: 5000
+      OTEL_SERVICE_NAME: chaos-engine
+      OTEL_SERVICE_ROLE: chaos
+    depends_on: [otel-collector, jaeger]
+    ports: ["3010:3010"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3010/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  traffic-generator:
+    build: { context: ., dockerfile: Dockerfile.node, args: { SERVICE: traffic-generator } }
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: traffic-generator
+      CHAOS_URL: http://chaos-engine:3010
+      GW: http://api-gateway:3000
+    depends_on: [api-gateway, chaos-engine, otel-collector, dashboard-service]
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_JAEGER_UI: http://localhost:16686
+        VITE_API_BASE: /api
+        VITE_GW_META: /gmeta
+    depends_on: [dashboard-service, api-gateway]
+    ports: ["8080:80"]
+
