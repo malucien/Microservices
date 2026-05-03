@@ -38,6 +38,7 @@ services:
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4317
       OTEL_EXPORTER_OTLP_INSECURE: "true"
       CHAOS_URL: http://chaos-engine:3010
+      CHAOS_DISABLED: "1"
     depends_on: [otel-collector, chaos-engine]
     ports: ["3001:3001"]
     healthcheck: { test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3001/health',r=>process.exit(r&&r.statusCode<500?0:1)).on('error',()=>process.exit(1))"], interval: 5s, timeout: 3s, retries: 5 }

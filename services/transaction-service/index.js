@@ -7,6 +7,7 @@ const { createExecuteIdempotencyStore } = require("./lib/executeIdempotencyStore
 const { requestIdMiddleware, createExecuteIdempotencyMiddleware } = require("./lib/idempotencyMiddleware");
 const { log } = require("./lib/logger");
 const emitDash = require("./lib/dash-emit");
+const { createNodeCache } = require("./lib/executeContext");
 
 const app = express();
 app.use(express.json());
@@ -32,7 +33,7 @@ function buildOutboundHeaders(req, more) {
  */
 function postJson(url, body, extraHeaders, req) {
   return httpClient.post(url, body, {
-    timeout: 15000,
+    timeout: +(process.env.TX_HTTP_TIMEOUT_MS || "") || 15000,
     validateStatus: () => true,
     headers: buildOutboundHeaders(req, extraHeaders)
   });
@@ -79,72 +80,107 @@ app.post("/execute", async (req, res) => {
     return res.status(status).json(body);
   }
 
-  async function emit1(status) {
-    const p =
+  /** Non-blocking: dashboard must not extend critical path (was inflating latency_ms avg ~1s+). */
+  function scheduleDash(status, latencyMs) {
+    const path =
       status === "success"
         ? ["api-gateway", "transaction-service", "fraud-service", "payment-service", "notification-service"]
         : ["api-gateway", "transaction-service", "fraud-service", "payment-service"];
-    return emitDash({
+    void emitDash({
       transaction_id: id,
       type,
       amount: amt,
       status,
-      latency_ms: Date.now() - t0,
+      latency_ms: latencyMs,
       trace_id: tr,
-      path: p,
+      path,
       timestamp: new Date().toISOString()
-    });
+    }).catch(() => {});
   }
 
   try {
     await withChaos("transaction-service");
+    /** Single-request orchestration cache (idempotent reads / snapshots). */
+    const execCtx = createNodeCache();
     if (type === "transfer" && !tto) {
-      await emit1("failed");
-      return finish(400, { err: "to" }, true);
+      const lm = Date.now() - t0;
+      await finish(400, { err: "to" }, true);
+      scheduleDash("failed", lm);
+      return;
     }
     if (!["transfer", "withdraw", "deposit"].includes(type)) {
-      await emit1("failed");
-      return finish(400, { err: "type" }, true);
+      const lm = Date.now() - t0;
+      await finish(400, { err: "type" }, true);
+      scheduleDash("failed", lm);
+      return;
     }
+    let velocityForFraud = null;
     if (type === "transfer" && tto) {
-      if (!(await adj(u, -amt, id, req))) {
-        await emit1("failed");
-        return finish(400, { err: "debit" }, true);
+      const batch = await execCtx.getOr("transfer-ledger:" + id, () => postTransferBatch(u, tto, amt, id, req));
+      if (!batch.ok) {
+        const lm = Date.now() - t0;
+        await finish(400, { err: batch.err || "debit" }, true);
+        scheduleDash("failed", lm);
+        return;
       }
-      if (!(await adj(tto, +amt, id, req))) {
-        await adj(u, +amt, id, req);
-        await emit1("failed");
-        return finish(400, { err: "credit" }, true);
+      velocityForFraud = batch.velocity_subject;
+    } else if (type === "withdraw") {
+      const ar = await adj(u, -amt, id, req);
+      if (!ar.ok) {
+        const lm = Date.now() - t0;
+        await finish(400, { err: "w" }, true);
+        scheduleDash("failed", lm);
+        return;
       }
-    } else if (type === "withdraw" && !(await adj(u, -amt, id, req))) {
-      await emit1("failed");
-      return finish(400, { err: "w" }, true);
-    } else if (type === "deposit" && !(await adj(u, +amt, id, req))) {
-      await emit1("failed");
-      return finish(500, { err: "d" }, false);
+      if (ar.body && typeof ar.body.lastPeriodOps === "number") {
+        velocityForFraud = { user: u, lastPeriodOps: ar.body.lastPeriodOps };
+      }
+    } else if (type === "deposit") {
+      const ar = await adj(u, +amt, id, req);
+      if (!ar.ok) {
+        const lm = Date.now() - t0;
+        await finish(500, { err: "d" }, false);
+        scheduleDash("failed", lm);
+        return;
+      }
+      if (ar.body && typeof ar.body.lastPeriodOps === "number") {
+        velocityForFraud = { user: u, lastPeriodOps: ar.body.lastPeriodOps };
+      }
+    }
+    const fraudBody = { user: u, amount: amt, type, transaction_id: id };
+    if (velocityForFraud) {
+      fraudBody.velocity_subject = velocityForFraud;
     }
     const [fR, pR] = await Promise.all([
-      postJson(
-        FU + "/evaluate",
-        { user: u, amount: amt, type, transaction_id: id },
-        { "X-Idempotency-Key": id + "-fraud" },
-        req
-      ),
+      postJson(FU + "/evaluate", fraudBody, { "X-Idempotency-Key": id + "-fraud" }, req),
       pay3(u, amt, id, req)
     ]);
     const fraudOK = fR && fR.data && fR.data.allow === true;
     const payOK = pR && pR.data && pR.data.status === "success" && pR.status < 300;
     if (!fraudOK || !payOK) {
       if (type === "transfer" && tto) {
-        await adj(tto, -amt, id, req).catch(() => {});
-        await adj(u, +amt, id, req).catch(() => {});
+        await postJson(
+          A + "/adjust-batch",
+          {
+            transaction_id: id + "-rollback",
+            velocity_user: u,
+            ops: [
+              { user: tto, delta: -amt, request_id: id + "-rb-" + tto + "-m" },
+              { user: u, delta: +amt, request_id: id + "-rb-" + u + "-p" }
+            ]
+          },
+          { "X-Idempotency-Key": id + "-batch-rollback" },
+          req
+        ).catch(() => {});
       } else if (type === "withdraw") {
         await adj(u, +amt, id, req).catch(() => {});
       } else {
         await adj(u, -amt, id, req).catch(() => {});
       }
-      await emit1("failed");
-      return finish(409, { id, err: "fraud_or_pay" }, true);
+      const lm = Date.now() - t0;
+      await finish(409, { id, err: "fraud_or_pay" }, true);
+      scheduleDash("failed", lm);
+      return;
     }
     setImmediate(() => {
       postJson(
@@ -154,19 +190,21 @@ app.post("/execute", async (req, res) => {
         req
       ).catch(() => {});
     });
-    await emit1("success");
+    const lmOk = Date.now() - t0;
     const span = trace.getActiveSpan();
     if (span) {
       span.setStatus({ code: SpanStatusCode.OK });
     }
-    return finish(200, { id, type, amount: amt, trace_id: tr }, true);
+    await finish(200, { id, type, amount: amt, trace_id: tr }, true);
+    scheduleDash("success", lmOk);
+    return;
   } catch (e) {
     const span = trace.getActiveSpan();
     if (span) {
       span.setStatus({ code: SpanStatusCode.ERROR, message: (e && e.message) || "execute" });
     }
     try {
-      await emit1("failed");
+      scheduleDash("failed", Date.now() - t0);
     } catch {
       0;
     }
@@ -196,9 +234,40 @@ async function adj(user, d, tx, req) {
     req
   );
   if (r && r.status < 400) {
-    return 1;
+    return { ok: true, body: r.data };
   }
-  return 0;
+  return { ok: false, body: r && r.data };
+}
+
+/**
+ * Transfer debit + credit in one HTTP round-trip; includes velocity for fraud (no extra account GET in fraud-service).
+ */
+async function postTransferBatch(from, to, amt, txId, req) {
+  const r = await postJson(
+    A + "/adjust-batch",
+    {
+      transaction_id: txId,
+      velocity_user: from,
+      ops: [
+        { user: from, delta: -amt, request_id: txId + "-adj-" + from + "-" + (-amt) },
+        { user: to, delta: +amt, request_id: txId + "-adj-" + to + "-" + (+amt) }
+      ]
+    },
+    { "X-Idempotency-Key": txId + "-batch-adj" },
+    req
+  );
+  if (r && r.status < 400 && r.data && r.data.ok && r.data.velocity_subject) {
+    return { ok: true, velocity_subject: r.data.velocity_subject };
+  }
+  const d = r && r.data;
+  const at = d && typeof d.at === "number" ? d.at : -1;
+  if (at === 0) {
+    return { ok: false, err: "debit" };
+  }
+  if (at === 1) {
+    return { ok: false, err: "credit" };
+  }
+  return { ok: false, err: "ledger" };
 }
 
 app.use((_e, _req, res) => res.status(500).json({ e: 1 }));

@@ -8,8 +8,9 @@ const defaultTimeout = defaultTimeoutEnv != null && String(defaultTimeoutEnv).tr
 /** Options passed to `http.Agent` / `https.Agent` (pooling / keep-alive). */
 const agentOptions = {
   keepAlive: true,
+  keepAliveMsecs: 10_000,
   maxSockets: 100,
-  maxFreeSockets: 20
+  maxFreeSockets: 50
 };
 
 /** Base headers for observability; safe to merge with service-specific headers. */

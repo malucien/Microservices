@@ -23,7 +23,7 @@ export default function Dashboard() {
     const p = (api && api.startsWith("http") ? "" : window.location.origin) + api;
     const u = p + "/transactions/recent?limit=50" + (filter ? "&type=" + encodeURIComponent(filter) : "");
     fetch(u, { cache: "no-store" })
-      .then((o) => o.json())
+      .then((o) => (o.ok ? o.json() : Promise.reject(new Error("recent " + o.status))))
       .then((d) => {
         if (d && Array.isArray(d.recent) && d.recent.length) {
           setRows((o) => {
@@ -33,7 +33,7 @@ export default function Dashboard() {
           });
         }
       })
-      .catch(() => 0);
+      .catch(() => {});
   }, [filter]);
 
   useEffect(() => {
@@ -63,12 +63,13 @@ export default function Dashboard() {
 
   const metrics = useMemo(() => {
     const t0 = Date.now() - 5000;
+    /** Same 5s window for TPS, avg latency, and failure rate (avoid stale rows inflating avg ms). */
     const w = rows.filter((x) => !x.timestamp || new Date(x.timestamp).getTime() >= t0);
     const tps = w.length / 5;
-    const lats = rows.map((x) => +x.latency_ms).filter((n) => n > 0);
+    const lats = w.map((x) => +x.latency_ms).filter((n) => n > 0);
     const avgL = lats.length ? lats.reduce((a, b) => a + b, 0) / lats.length : 0;
-    const failN = rows.filter((x) => (x.status + "").toLowerCase() === "failed");
-    const failR = rows.length ? (100 * failN.length) / rows.length : 0;
+    const failN = w.filter((x) => (x.status + "").toLowerCase() === "failed");
+    const failR = w.length ? (100 * failN.length) / w.length : 0;
     return { tps, failR, avgL };
   }, [rows]);
 
@@ -133,6 +134,11 @@ export default function Dashboard() {
           <b>ms</b>
           <b>time</b>
         </div>
+        {list.length === 0 && (
+          <div style={{ padding: "14px 12px", opacity: 0.72, fontSize: 14 }}>
+            No rows yet. Rows appear after completed flows emit to the dashboard (traffic-generator hits the gateway, or call POST /transfer etc.). The list is in-memory and resets when the dashboard container restarts.
+          </div>
+        )}
         {list.map((x) => {
           const bad = (x.status + "").toLowerCase() === "failed";
           return (

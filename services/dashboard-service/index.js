@@ -3,7 +3,6 @@ const express = require("express");
 const cors = require("cors");
 const { WebSocketServer } = require("ws");
 const Redis = require("ioredis");
-const { withChaos } = require("./lib/chaos");
 const { log } = require("./lib/logger");
 
 const app = express();
@@ -65,14 +64,8 @@ app.get("/stream/transactions", (req, res) => {
     ssec.delete(res);
   });
 });
-app.get("/transactions/recent", async (req, res) => {
-  try {
-    await withChaos("dashboard-service");
-  } catch (e) {
-    if (e && e.status) {
-      return res.status(500).json({ e: 1 });
-    }
-  }
+/** Intentionally no `withChaos` here: UI reads must stay available while chaos injects 500s elsewhere. */
+app.get("/transactions/recent", (req, res) => {
   const t = (req.query.type || "").toLowerCase();
   const n = Math.min(100, Math.max(1, +req.query.limit || 20));
   const a = t ? mem.filter((x) => (x.type + "").toLowerCase() === t) : mem;

@@ -1,7 +1,7 @@
 const express = require("express");
 const { randomInt } = require("crypto");
 const { withChaos, jitter } = require("./lib/chaos");
-const { createIdempotencyStore, backoffMs, safeIdempotencyHeader } = require("./lib/idempotency");
+const { createIdempotencyStore, safeIdempotencyHeader } = require("./lib/idempotency");
 const { log } = require("./lib/logger");
 
 const app = express();
@@ -35,45 +35,33 @@ app.post("/pay", async (req, res) => {
     }
   }
 
-  /* One withChaos per request; loop only for simulated PSP / transport retry (idempotent at pay layer). */
   try {
     await withChaos("payment-service");
   } catch (e) {
     return res.status(500).json({ error: (e && e.message) || "chaos" });
   }
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      await pspCall(amount, user, txId);
-      if (randomInt(100) < 6) {
-        if (attempt < 1) {
-          await new Promise((r) => setTimeout(r, backoffMs(attempt, 40)));
-          continue;
-        }
-        const out = { status: "failed", reason: "psp" };
-        if (key) {
-          idem.set(key, { status: 502, body: out });
-        }
-        return res.status(502).json(out);
-      }
-      log({ msg: "pay_ok" }, { user, amount, attempt });
-      const ok = { status: "success", took_ms: Date.now() - start };
+  try {
+    await pspCall(amount, user, txId);
+    if (randomInt(100) < 2) {
+      const out = { status: "failed", reason: "psp" };
       if (key) {
-        idem.set(key, { status: 200, body: ok });
+        idem.set(key, { status: 502, body: out });
       }
-      return res.json(ok);
-    } catch (e) {
-      if (attempt < 1) {
-        await new Promise((r) => setTimeout(r, backoffMs(attempt, 50)));
-        continue;
-      }
-      return res.status(e.status || 500).json({ error: (e && e.message) || "e" });
+      return res.status(502).json(out);
     }
+    log({ msg: "pay_ok" }, { user, amount });
+    const ok = { status: "success", took_ms: Date.now() - start };
+    if (key) {
+      idem.set(key, { status: 200, body: ok });
+    }
+    return res.json(ok);
+  } catch (e) {
+    return res.status(e.status || 500).json({ error: (e && e.message) || "e" });
   }
 });
 
 async function pspCall() {
-  await new Promise((r) => setTimeout(r, 15 + randomInt(45)));
   await jitter();
 }
 app.use((e, _req, res) => res.status(500).json({ error: e && e.message }));

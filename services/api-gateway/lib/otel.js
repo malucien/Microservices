@@ -45,7 +45,16 @@ if (process.env.OTEL_DISABLED === "1") {
       getNodeAutoInstrumentations({
         "@opentelemetry/instrumentation-http": {
           /* Avoid duplicate “server” work on trivial probes; do not remove HTTP instrumentation. */
-          ignoreIncomingRequestHook: (req) => (req.url && req.url.split("?")[0] === "/health") || false
+          ignoreIncomingRequestHook: (req) => (req.url && req.url.split("?")[0] === "/health") || false,
+          /* Chaos polling is non-business; omit client spans to reduce merged TCP_CONNECT noise in traces. */
+          ignoreOutgoingRequestHook: (req) => {
+            try {
+              const host = (req.host || req.hostname || "").split(":")[0];
+              return host === "chaos-engine" || String(req.host || "").startsWith("chaos-engine");
+            } catch {
+              return false;
+            }
+          }
         }
       })
     ]

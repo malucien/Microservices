@@ -35,16 +35,12 @@ async function runMeta() {
         resolveService("dashboard") + "/health",
         resolveService("chaos") + "/health"
       ];
-  let o = 0;
-  for (const h of urls) {
-    try {
-      if ((await httpClient.get(h, { timeout: 2000, validateStatus: () => true })).status < 500) {
-        o++;
-      }
-    } catch {
-      0;
-    }
-  }
+  const settled = await Promise.all(
+    urls.map((h) =>
+      httpClient.get(h, { timeout: 2000, validateStatus: () => true }).catch(() => ({ status: 503 }))
+    )
+  );
+  const o = settled.filter((r) => r && r.status < 500).length;
   return { status: 200, body: { activeServices: o, total: urls.length } };
 }
 
@@ -92,7 +88,7 @@ async function runBalance(req) {
  */
 async function runExecute(req, type) {
   try {
-    await withChaos("api-gateway");
+    /** No `withChaos` here: chaos error500 on the BFF would throw before the forward to TX and surface as `{ e: 1 }` with no orchestration. Chaos still applies inside transaction-service and peers. */
     const b = { ...(req.body || {}), type };
     b.fromUser = b.fromUser || b.user || "u1";
     if (type === "transfer" && b.to) {
@@ -107,8 +103,10 @@ async function runExecute(req, type) {
     const r = await httpClient.post(T() + "/execute", b, { timeout: 50000, headers: h, validateStatus: () => true });
     return { status: r.status, body: r.data };
   } catch (e) {
-    log({ msg: "g_e" });
-    return { status: 500, body: { e: 1 } };
+    const code = e && (e.code || e.errno);
+    const detail = (e && e.message) || String(e);
+    log({ msg: "g_e" }, { code, detail: detail.slice(0, 200) });
+    return { status: 500, body: { e: 1, err: "forward", code: code || undefined } };
   }
 }
 

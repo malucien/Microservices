@@ -5,8 +5,22 @@ const { log } = require("./logger");
 
 const CHAOS = process.env.CHAOS_URL || "http://chaos-engine:3010";
 
+/** When set (default in compose), skip chaos HTTP, injected latency, and artificial jitter — fast stable paths. */
+const CHAOS_DISABLED =
+  process.env.CHAOS_DISABLED === "1" || String(process.env.CHAOS_DISABLED || "").toLowerCase() === "true";
+
+/** Optional simulated jitter cap in ms (0 = none). Ignored when CHAOS_DISABLED. */
+function jitterMs() {
+  const n = +(process.env.CHAOS_JITTER_MAX_MS || "0");
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function jitter() {
-  return new Promise((r) => setTimeout(r, 50 + Math.random() * 450));
+  const max = jitterMs();
+  if (max <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((r) => setTimeout(r, Math.random() * max));
 }
 
 /**
@@ -15,6 +29,9 @@ function jitter() {
  * @param {string} service
  */
 async function applyChaos(service) {
+  if (CHAOS_DISABLED) {
+    return;
+  }
   return otelContext.with(suppressTracing(otelContext.active()), async () => {
     try {
       const { data } = await httpClient.get(`${CHAOS}/effect`, { params: { service }, timeout: 2000, validateStatus: () => true });
@@ -39,6 +56,9 @@ async function applyChaos(service) {
  * @param {string} service
  */
 async function withChaos(service) {
+  if (CHAOS_DISABLED) {
+    return;
+  }
   await applyChaos(service);
   await jitter();
 }

@@ -5,6 +5,8 @@ const { log } = require("./lib/logger");
 const app = express();
 app.use(express.json());
 const P = +process.env.CHAOS_PERIOD_MS || 5000;
+const CHAOS_DISABLED =
+  process.env.CHAOS_DISABLED === "1" || String(process.env.CHAOS_DISABLED || "").toLowerCase() === "true";
 const efx = {
   "api-gateway": { latencyMs: 0, error500: 0 },
   "auth-service": { latencyMs: 0, error500: 0 },
@@ -21,6 +23,9 @@ setInterval(rotate, P);
 rotate();
 function rotate() {
   for (const k of Object.keys(efx)) efx[k] = { latencyMs: 0, error500: 0 };
+  if (CHAOS_DISABLED) {
+    return;
+  }
   for (let i = 0; i < 2 + (randomInt(2) | 0); i++) {
     const a = Object.keys(efx);
     const k = a[randomInt(a.length)];

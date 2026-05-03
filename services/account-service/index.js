@@ -78,11 +78,90 @@ app.post("/adjust", async (req, res) => {
     }
     BAL.set(u, b);
     OPS.set(u, (OPS.get(u) || 0) + 1);
-    const outb = { user: u, balance: b };
+    const outb = { user: u, balance: b, lastPeriodOps: getVel(u) };
     if (k) {
       adjustIdem.set(k, { status: 200, body: outb });
     }
     return res.json(outb);
+  } catch (e) {
+    res.status(500).json({ error: (e && e.message) || "e" });
+  }
+});
+
+/**
+ * Multi-hop ledger in one process / one HTTP round-trip (transfer debit + credit).
+ * Idempotency: `X-Idempotency-Key` or `transaction_id` (body). On mid-batch failure, prior ops are rolled back.
+ * `velocity_user` selects which user’s `lastPeriodOps` is returned for downstream fraud (defaults to first op’s user).
+ */
+app.post("/adjust-batch", async (req, res) => {
+  const b = req.body || {};
+  const { transaction_id, ops, velocity_user } = b;
+  const idemH = safeIdempotencyHeader(req);
+  const k = idemH
+    ? "batadj:" + idemH
+    : transaction_id
+      ? "batadj:tx:" + String(transaction_id).trim()
+      : null;
+  if (k) {
+    const prior = adjustIdem.get(k);
+    if (prior) {
+      return res.status(prior.status).json(prior.body);
+    }
+  }
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return res.status(400).json({ error: "ops" });
+  }
+  try {
+    await withChaos("account-service");
+    const results = [];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i] || {};
+      const user = op.user;
+      const delta = (op.delta | 0) + 0;
+      if (user == null || user === "") {
+        for (let j = i - 1; j >= 0; j--) {
+          const rj = results[j];
+          BAL.set(rj.user, BAL.get(rj.user) - rj.appliedDelta);
+          OPS.set(rj.user, Math.max(0, (OPS.get(rj.user) || 0) - 1));
+        }
+        return res.status(400).json({ error: "user", at: i });
+      }
+      if (!BAL.has(user + "")) {
+        BAL.set(user + "", 1000);
+      }
+      const u = user + "";
+      const nb = BAL.get(u) + delta;
+      if (nb < 0) {
+        for (let j = i - 1; j >= 0; j--) {
+          const rj = results[j];
+          BAL.set(rj.user, BAL.get(rj.user) - rj.appliedDelta);
+          OPS.set(rj.user, Math.max(0, (OPS.get(rj.user) || 0) - 1));
+        }
+        const body = { error: "insufficient", at: i };
+        if (k) {
+          adjustIdem.set(k, { status: 400, body });
+        }
+        return res.status(400).json(body);
+      }
+      BAL.set(u, nb);
+      OPS.set(u, (OPS.get(u) || 0) + 1);
+      results.push({ user: u, balance: nb, appliedDelta: delta });
+    }
+    const velU = (velocity_user != null ? String(velocity_user).trim() : results[0].user) + "";
+    const out = {
+      ok: true,
+      transaction_id: transaction_id != null ? String(transaction_id) : null,
+      results: results.map((r) => ({
+        user: r.user,
+        balance: r.balance,
+        lastPeriodOps: getVel(r.user)
+      })),
+      velocity_subject: { user: velU, lastPeriodOps: getVel(velU) }
+    };
+    if (k) {
+      adjustIdem.set(k, { status: 200, body: out });
+    }
+    return res.json(out);
   } catch (e) {
     res.status(500).json({ error: (e && e.message) || "e" });
   }

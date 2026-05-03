@@ -6,7 +6,7 @@ const { log } = require("./lib/logger");
 const G = process.env.GW || "http://api-gateway:3000";
 const syntheticHeaders = { "X-Trace-Synthetic": "true" };
 function scheduleTick() {
-  setTimeout(tick, 100 + randomInt(400));
+  setTimeout(tick, 40 + randomInt(120));
 }
 function pickU() {
   return "u" + (1 + randomInt(20));
@@ -28,7 +28,8 @@ async function tick() {
       }
     }
     const u = pickU();
-    const t = randomInt(4);
+    /** Bias toward execute paths so dashboard TPS reflects transfers (was ~25% TX-only traffic). */
+    const t = randomInt(5);
     if (t === 0) {
       await httpClient.post(
         G + "/login",
@@ -37,7 +38,7 @@ async function tick() {
       );
     } else if (t === 1) {
       await httpClient.get(G + "/balance?user=" + u, { timeout: 10000, headers: syntheticHeaders, validateStatus: () => true });
-    } else if (t === 2) {
+    } else if (t === 2 || t === 4) {
       const o = pickU2not(u);
       await httpClient.post(
         G + "/transfer",
